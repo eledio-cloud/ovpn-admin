@@ -1048,6 +1048,10 @@ func (oAdmin *OvpnAdmin) userCreate(username, password string) (bool, string) {
 	} else {
 		o := runBash(fmt.Sprintf("cd %s && %s --batch build-client-full %s nopass 1>/dev/null", *easyrsaDirPath, *easyrsaBinPath, username))
 		log.Debug(o)
+		if !checkUserExist(username) {
+			log.Errorf("easyrsa did not issue a certificate for user %s: %s", username, o)
+			return false, fmt.Sprintf("Certificate for user \"%s\" was not issued", username)
+		}
 	}
 
 	if *authByPassword {
@@ -1099,6 +1103,65 @@ func (oAdmin *OvpnAdmin) getUserStatistic(username string) []clientStatus {
 	return userStatistic
 }
 
+// userCertFlag returns the flag of the certificate of the user in index.txt,
+// "V" for valid and "R" for revoked, or "" when the user has none.
+func userCertFlag(username string) string {
+	for _, u := range indexTxtParser(fRead(*indexTxtPath)) {
+		if u.DistinguishedName == "/CN="+username {
+			return u.Flag
+		}
+	}
+	return ""
+}
+
+// revokeUserCert revokes the certificate of the user in the PKI on the file
+// system and updates the CRL. It checks index.txt afterwards: runBash does not
+// tell a failure.
+func revokeUserCert(username string) error {
+	if userCertFlag(username) != "R" {
+		o := runBash(fmt.Sprintf("cd %s && echo yes | %s revoke %s 1>/dev/null", *easyrsaDirPath, *easyrsaBinPath, username))
+		log.Debugln(o)
+		if userCertFlag(username) != "R" {
+			return fmt.Errorf("certificate of user \"%s\" was not revoked: %s", username, o)
+		}
+	}
+	o := runBash(fmt.Sprintf("cd %s && %s gen-crl 1>/dev/null", *easyrsaDirPath, *easyrsaBinPath))
+	log.Debugln(o)
+	return nil
+}
+
+// retireUserCert revokes the certificate of the user and renames its line in
+// index.txt, so the name is free for a new certificate. It returns the serial
+// number of the certificate.
+func retireUserCert(username string) (string, error) {
+	if err := revokeUserCert(username); err != nil {
+		return "", err
+	}
+	uniqHash := strings.Replace(uuid.New().String(), "-", "", -1)
+	usersFromIndexTxt := indexTxtParser(fRead(*indexTxtPath))
+	for i := range usersFromIndexTxt {
+		if usersFromIndexTxt[i].DistinguishedName == "/CN="+username {
+			usersFromIndexTxt[i].DistinguishedName = "/CN=REVOKED-" + username + "-" + uniqHash
+			return usersFromIndexTxt[i].SerialNumber, fWrite(*indexTxtPath, renderIndexTxt(usersFromIndexTxt))
+		}
+	}
+	return "", fmt.Errorf("user \"%s\" not found", username)
+}
+
+// killUserSessions disconnects the user. It reads the connected clients anew,
+// the list from updateState may be half a minute old.
+func (oAdmin *OvpnAdmin) killUserSessions(username string) {
+	oAdmin.activeClients = oAdmin.mgmtGetActiveClients()
+	userConnected, userConnectedTo := isUserConnected(username, oAdmin.activeClients)
+	log.Tracef("User %s connected: %t", username, userConnected)
+	if userConnected {
+		for _, connection := range userConnectedTo {
+			oAdmin.mgmtKillUserConnection(username, connection)
+			log.Infof("Session for user \"%s\" killed", username)
+		}
+	}
+}
+
 func (oAdmin *OvpnAdmin) userRevoke(username string) (error, string) {
 	log.Infof("Revoke certificate for user %s", username)
 	if checkUserExist(username) {
@@ -1109,8 +1172,10 @@ func (oAdmin *OvpnAdmin) userRevoke(username string) (error, string) {
 				log.Error(err)
 			}
 		} else {
-			o := runBash(fmt.Sprintf("cd %[1]s && echo yes | %[2]s revoke %[3]s 1>/dev/null && %[2]s gen-crl 1>/dev/null", *easyrsaDirPath, *easyrsaBinPath, username))
-			log.Debugln(o)
+			if err := revokeUserCert(username); err != nil {
+				log.Error(err)
+				return err, err.Error()
+			}
 		}
 
 		if *authByPassword {
@@ -1119,14 +1184,7 @@ func (oAdmin *OvpnAdmin) userRevoke(username string) (error, string) {
 		}
 
 		crlFix()
-		userConnected, userConnectedTo := isUserConnected(username, oAdmin.activeClients)
-		log.Tracef("User %s connected: %t", username, userConnected)
-		if userConnected {
-			for _, connection := range userConnectedTo {
-				oAdmin.mgmtKillUserConnection(username, connection)
-				log.Infof("Session for user \"%s\" killed", username)
-			}
-		}
+		oAdmin.killUserSessions(username)
 
 		oAdmin.setState()
 		return nil, fmt.Sprintf("user \"%s\" revoked", username)
@@ -1209,23 +1267,24 @@ func (oAdmin *OvpnAdmin) userRotate(username, newPassword string) (error, string
 		} else {
 
 			var oldUserIndex, newUserIndex int
-			var oldUserSerial string
 
-			uniqHash := strings.Replace(uuid.New().String(), "-", "", -1)
-
-			usersFromIndexTxt := indexTxtParser(fRead(*indexTxtPath))
-			for i := range usersFromIndexTxt {
-				if usersFromIndexTxt[i].DistinguishedName == "/CN="+username {
-					oldUserSerial = usersFromIndexTxt[i].SerialNumber
-					usersFromIndexTxt[i].DistinguishedName = "/CN=REVOKED-" + username + "-" + uniqHash
-					oldUserIndex = i
-					break
+			// what userCreate would refuse, before the old certificate is revoked
+			if err := validateUsername(username); err != nil {
+				return err, err.Error()
+			}
+			if *authByPassword {
+				if err := validatePassword(newPassword); err != nil {
+					return err, err.Error()
 				}
 			}
-			err := fWrite(*indexTxtPath, renderIndexTxt(usersFromIndexTxt))
+
+			oldUserSerial, err := retireUserCert(username)
 			if err != nil {
 				log.Error(err)
+				return err, err.Error()
 			}
+			crlFix()
+			oAdmin.killUserSessions(username)
 
 			if *authByPassword {
 				o := runBash(fmt.Sprintf("openvpn-user delete --force --db.path %s --user %s", *authDatabase, username))
@@ -1234,7 +1293,8 @@ func (oAdmin *OvpnAdmin) userRotate(username, newPassword string) (error, string
 
 			userCreated, userCreateMessage := oAdmin.userCreate(username, newPassword)
 			if !userCreated {
-				usersFromIndexTxt = indexTxtParser(fRead(*indexTxtPath))
+				// the user stays in the list, revoked
+				usersFromIndexTxt := indexTxtParser(fRead(*indexTxtPath))
 				for i := range usersFromIndexTxt {
 					if usersFromIndexTxt[i].SerialNumber == oldUserSerial {
 						usersFromIndexTxt[i].DistinguishedName = "/CN=" + username
@@ -1248,7 +1308,7 @@ func (oAdmin *OvpnAdmin) userRotate(username, newPassword string) (error, string
 				return errors.New(fmt.Sprintf("error rotaing user due:  %s", userCreateMessage)), userCreateMessage
 			}
 
-			usersFromIndexTxt = indexTxtParser(fRead(*indexTxtPath))
+			usersFromIndexTxt := indexTxtParser(fRead(*indexTxtPath))
 			for i := range usersFromIndexTxt {
 				if usersFromIndexTxt[i].DistinguishedName == "/CN="+username {
 					newUserIndex = i
@@ -1281,22 +1341,15 @@ func (oAdmin *OvpnAdmin) userDelete(username string) (error, string) {
 				log.Error(err)
 			}
 		} else {
-			uniqHash := strings.Replace(uuid.New().String(), "-", "", -1)
-			usersFromIndexTxt := indexTxtParser(fRead(*indexTxtPath))
-			for i := range usersFromIndexTxt {
-				if usersFromIndexTxt[i].DistinguishedName == "/CN="+username {
-					usersFromIndexTxt[i].DistinguishedName = "/CN=REVOKED-" + username + "-" + uniqHash
-					break
-				}
+			if _, err := retireUserCert(username); err != nil {
+				log.Error(err)
+				return err, err.Error()
 			}
 			if *authByPassword {
 				_ = runBash(fmt.Sprintf("openvpn-user delete --force --db.path %s --user %s", *authDatabase, username))
 			}
-			err := fWrite(*indexTxtPath, renderIndexTxt(usersFromIndexTxt))
-			if err != nil {
-				log.Error(err)
-			}
-			_ = runBash(fmt.Sprintf("cd %s && %s gen-crl 1>/dev/null ", *easyrsaDirPath, *easyrsaBinPath))
+			crlFix()
+			oAdmin.killUserSessions(username)
 		}
 		crlFix()
 		oAdmin.clients = oAdmin.usersList()
